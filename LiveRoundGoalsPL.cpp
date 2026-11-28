@@ -134,7 +134,7 @@ static ID3D11VertexShader* g_vs=nullptr; static ID3D11PixelShader* g_ps=nullptr;
 static ID3D11BlendState* g_bs=nullptr; static ID3D11RasterizerState* g_rs=nullptr; static ID3D11DepthStencilState* g_ds=nullptr;
 static ID3D11SamplerState* g_smp=nullptr; static ID3D11Texture2D* g_tex=nullptr; static ID3D11ShaderResourceView* g_srv=nullptr;
 static unsigned g_texSeq=0xFFFFFFFF; static UINT g_texH=0, g_texW=0, g_texPxW=0, g_texPxH=0; static bool g_gfxFail=false;
-static bool g_logged[8]={};
+static bool g_logged[8]={}; static const char* volatile g_stage="";
 static void LogOnce(int k,const char* m){ if(k<8&&!g_logged[k]){ g_logged[k]=true; Log("%s",m);} }
 
 static const char* kShader =
@@ -201,11 +201,14 @@ static bool BuildTexture(const Card& c, UINT screenH){
 
 static void DrawOverlay(IDXGISwapChain* sc, const Card& c, float alpha){
   if(g_gfxFail) return;
+  g_stage="getdevice";
   ID3D11Device* dev=nullptr; if(FAILED(sc->GetDevice(__uuidof(ID3D11Device),(void**)&dev))) return;
   if(dev!=g_dev){ ResetGfx(); g_dev=dev; g_dev->GetImmediateContext(&g_ctx); if(!InitGfx()){ g_gfxFail=true; return; } }
   else dev->Release();
   DXGI_SWAP_CHAIN_DESC d; sc->GetDesc(&d); UINT W=d.BufferDesc.Width, H=d.BufferDesc.Height; if(!W||!H) return;
+  g_stage="buildtexture";
   if(g_texSeq!=c.seq || g_texH!=H || !g_srv){ if(!BuildTexture(c,H)){ g_gfxFail=true; return; } g_texSeq=c.seq; g_texH=H; }
+  g_stage="backbuffer";
   ID3D11Texture2D* bb=nullptr; ID3D11RenderTargetView* rtv=nullptr;
   if(FAILED(sc->GetBuffer(0,__uuidof(ID3D11Texture2D),(void**)&bb))) return;
   HRESULT hr=g_dev->CreateRenderTargetView(bb,nullptr,&rtv); bb->Release();
@@ -217,31 +220,45 @@ static void DrawOverlay(IDXGISwapChain* sc, const Card& c, float alpha){
   float cbv[8]={ px/W*2-1, 1-py/H*2, pw/W*2, ph/H*2, alpha,0,0,0 };
   D3D11_MAPPED_SUBRESOURCE ms; if(SUCCEEDED(g_ctx->Map(g_cb,0,D3D11_MAP_WRITE_DISCARD,0,&ms))){ memcpy(ms.pData,cbv,32); g_ctx->Unmap(g_cb,0); }
 
-  // save state
+  g_stage="savestate";
   ID3D11RenderTargetView* o_rtv[8]={}; ID3D11DepthStencilView* o_dsv=nullptr; D3D11_VIEWPORT o_vp[16]; UINT o_nvp=16;
   ID3D11RasterizerState* o_rs=nullptr; ID3D11BlendState* o_bs=nullptr; FLOAT o_bf[4]; UINT o_sm=0; ID3D11DepthStencilState* o_ds=nullptr; UINT o_sref=0;
   ID3D11VertexShader* o_vs=nullptr; ID3D11PixelShader* o_ps=nullptr; ID3D11GeometryShader* o_gs=nullptr; ID3D11HullShader* o_hs=nullptr; ID3D11DomainShader* o_dss=nullptr;
-  ID3D11Buffer* o_vcb=nullptr; ID3D11ShaderResourceView* o_srv=nullptr; ID3D11SamplerState* o_smp=nullptr; ID3D11InputLayout* o_il=nullptr; D3D11_PRIMITIVE_TOPOLOGY o_topo;
+  ID3D11Buffer* o_vcb=nullptr; ID3D11Buffer* o_pcb=nullptr; ID3D11ShaderResourceView* o_srv=nullptr; ID3D11SamplerState* o_smp=nullptr; ID3D11InputLayout* o_il=nullptr; D3D11_PRIMITIVE_TOPOLOGY o_topo;
   g_ctx->OMGetRenderTargets(8,o_rtv,&o_dsv); g_ctx->RSGetViewports(&o_nvp,o_vp); g_ctx->RSGetState(&o_rs); g_ctx->OMGetBlendState(&o_bs,o_bf,&o_sm);
   g_ctx->OMGetDepthStencilState(&o_ds,&o_sref); g_ctx->VSGetShader(&o_vs,0,0); g_ctx->PSGetShader(&o_ps,0,0); g_ctx->GSGetShader(&o_gs,0,0);
-  g_ctx->HSGetShader(&o_hs,0,0); g_ctx->DSGetShader(&o_dss,0,0); g_ctx->VSGetConstantBuffers(0,1,&o_vcb); g_ctx->PSGetShaderResources(0,1,&o_srv);
+  g_ctx->HSGetShader(&o_hs,0,0); g_ctx->DSGetShader(&o_dss,0,0); g_ctx->VSGetConstantBuffers(0,1,&o_vcb); g_ctx->PSGetConstantBuffers(0,1,&o_pcb); g_ctx->PSGetShaderResources(0,1,&o_srv);
   g_ctx->PSGetSamplers(0,1,&o_smp); g_ctx->IAGetInputLayout(&o_il); g_ctx->IAGetPrimitiveTopology(&o_topo);
 
+  g_stage="draw";
   D3D11_VIEWPORT vp={0,0,(float)W,(float)H,0,1}; FLOAT bf[4]={0,0,0,0};
   g_ctx->OMSetRenderTargets(1,&rtv,nullptr); g_ctx->RSSetViewports(1,&vp); g_ctx->RSSetState(g_rs); g_ctx->OMSetBlendState(g_bs,bf,0xFFFFFFFF);
   g_ctx->OMSetDepthStencilState(g_ds,0); g_ctx->IASetInputLayout(nullptr); g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
   g_ctx->VSSetShader(g_vs,0,0); g_ctx->PSSetShader(g_ps,0,0); g_ctx->GSSetShader(nullptr,0,0); g_ctx->HSSetShader(nullptr,0,0); g_ctx->DSSetShader(nullptr,0,0);
-  g_ctx->VSSetConstantBuffers(0,1,&g_cb); g_ctx->PSSetShaderResources(0,1,&g_srv); g_ctx->PSSetSamplers(0,1,&g_smp);
+  g_ctx->VSSetConstantBuffers(0,1,&g_cb); g_ctx->PSSetConstantBuffers(0,1,&g_cb); g_ctx->PSSetShaderResources(0,1,&g_srv); g_ctx->PSSetSamplers(0,1,&g_smp);
   g_ctx->Draw(4,0);
 
-  // restore state
+  g_stage="restore";
   g_ctx->OMSetRenderTargets(8,o_rtv,o_dsv); g_ctx->RSSetViewports(o_nvp,o_vp); g_ctx->RSSetState(o_rs); g_ctx->OMSetBlendState(o_bs,o_bf,o_sm);
   g_ctx->OMSetDepthStencilState(o_ds,o_sref); g_ctx->VSSetShader(o_vs,0,0); g_ctx->PSSetShader(o_ps,0,0); g_ctx->GSSetShader(o_gs,0,0);
-  g_ctx->HSSetShader(o_hs,0,0); g_ctx->DSSetShader(o_dss,0,0); g_ctx->VSSetConstantBuffers(0,1,&o_vcb); g_ctx->PSSetShaderResources(0,1,&o_srv);
+  g_ctx->HSSetShader(o_hs,0,0); g_ctx->DSSetShader(o_dss,0,0); g_ctx->VSSetConstantBuffers(0,1,&o_vcb); g_ctx->PSSetConstantBuffers(0,1,&o_pcb); g_ctx->PSSetShaderResources(0,1,&o_srv);
   g_ctx->PSSetSamplers(0,1,&o_smp); g_ctx->IASetInputLayout(o_il); g_ctx->IASetPrimitiveTopology(o_topo);
   for(int i=0;i<8;i++) SafeRelease(o_rtv[i]);
   SafeRelease(o_dsv); SafeRelease(o_rs); SafeRelease(o_bs); SafeRelease(o_ds); SafeRelease(o_vs); SafeRelease(o_ps); SafeRelease(o_gs);
-  SafeRelease(o_hs); SafeRelease(o_dss); SafeRelease(o_vcb); SafeRelease(o_srv); SafeRelease(o_smp); SafeRelease(o_il); SafeRelease(rtv);
+  SafeRelease(o_hs); SafeRelease(o_dss); SafeRelease(o_vcb); SafeRelease(o_pcb); SafeRelease(o_srv); SafeRelease(o_smp); SafeRelease(o_il); SafeRelease(rtv);
+}
+
+
+static int FilterEx(EXCEPTION_POINTERS* ep){
+  Log("EXCECAO 0x%08lX em %p (etapa: %s)",ep->ExceptionRecord->ExceptionCode,ep->ExceptionRecord->ExceptionAddress,g_stage);
+  HMODULE m=nullptr; char nm[MAX_PATH]="?";
+  if(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)ep->ExceptionRecord->ExceptionAddress,&m)&&m) GetModuleFileNameA(m,nm,MAX_PATH);
+  Log("modulo: %s",nm); return EXCEPTION_EXECUTE_HANDLER;
+}
+static bool g_dead=false;
+static void SafeDraw(IDXGISwapChain* sc,const Card* c,float a){
+  if(g_dead) return;
+  __try{ DrawOverlay(sc,*c,a); } __except(FilterEx(GetExceptionInformation())){ g_dead=true; Log("overlay PL desativado apos excecao"); }
 }
 
 static bool g_f9=false; static DWORD g_lastF9=0;
@@ -267,7 +284,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc,UINT si,UINT fl)
     if(el>=c.duration){ EnterCriticalSection(&g_cs); g_card.active=false; LeaveCriticalSection(&g_cs); }
     else {
       float a=1.f; if(el<0.3f) a=el/0.3f; if(c.duration-el<0.5f) a=(c.duration-el)/0.5f;
-      DrawOverlay(sc,c,a);
+      SafeDraw(sc,&c,a);
     }
   }
   return g_origPresent(sc,si,fl);
